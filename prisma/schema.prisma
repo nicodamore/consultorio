@@ -1,0 +1,78 @@
+// Schema de base de datos — Consultorio Odontológico
+// SQLite para desarrollo local. Cambiar provider a "postgresql" para producción.
+// NO usa enums — SQLite no los soporta nativamente en Prisma.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              String    @id @default(cuid())
+  name            String
+  email           String    @unique
+  passwordHash    String?   // null hasta que el usuario la define desde el email
+  role            String    @default("secretaria") // "admin" | "secretaria" | "doctora"
+  isActive        Boolean   @default(true)
+  emailVerifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  tokens          VerificationToken[]
+}
+
+model VerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String
+  type      String    // "PASSWORD_SETUP" | "PASSWORD_RESET"
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+}
+
+model Patient {
+  id           String        @id @default(cuid())
+  firstName    String
+  lastName     String
+  dni          String?       @unique  // DNI único (nullable para datos viejos)
+  email        String?
+  phone        String?
+  medicalAlert String?
+  createdAt    DateTime      @default(now())
+  appointments Appointment[]
+  payments     Payment[]
+}
+
+model Appointment {
+  id          String   @id @default(cuid())
+  patient     Patient  @relation(fields: [patientId], references: [id])
+  patientId   String
+  start       DateTime
+  durationMin Int      @default(30)
+  status      String   @default("pendiente") // "pendiente" | "confirmado" | "atendido" | "ausente" | "cancelado"
+  reason      String?
+  createdAt   DateTime @default(now())
+
+  @@index([start])
+  @@index([patientId])
+  @@index([status])
+}
+
+model Payment {
+  id        String   @id @default(cuid())
+  patient   Patient  @relation(fields: [patientId], references: [id])
+  patientId String
+  amount    Float
+  method    String   @default("efectivo") // "efectivo" | "tarjeta" | "transferencia"
+  date      DateTime @default(now())
+  createdAt DateTime @default(now())
+
+  @@index([date])
+}

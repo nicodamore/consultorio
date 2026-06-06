@@ -1,0 +1,233 @@
+// ════════════════════════════════════════════════════════════════
+// SCHEMA MULTI-TENANT — PRODUCCIÓN
+// Estrategia: Shared Database, Shared Schema, aislamiento por clinicId
+// Base de datos: PostgreSQL (requerido para enums, índices compuestos,
+//                concurrencia real y, opcionalmente, Row Level Security)
+//
+// Para adoptar:
+//   1. cp prisma/schema.production.prisma prisma/schema.prisma
+//   2. DATABASE_URL="postgresql://..." en .env
+//   3. npx prisma migrate dev --name init-multitenant
+// ════════════════════════════════════════════════════════════════
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ══════════════ ENUMS ══════════════
+
+enum UserRole {
+  OWNER      // Dueño: control total + facturación/suscripción
+  ADMIN      // Administración completa dentro de la clínica
+  DOCTOR     // Profesional: acceso clínico a sus pacientes
+  ASSISTANT  // Secretaría: agenda y datos no-clínicos
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  ATTENDED
+  NO_SHOW
+  CANCELLED
+}
+
+enum CoverageType {
+  PARTICULAR
+  OBRA_SOCIAL
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+}
+
+// ══════════════ TENANT ROOT ══════════════
+// Cada Clinic es un tenant. TODO dato sensible cuelga de acá.
+
+model Clinic {
+  id   String @id @default(cuid())
+  slug String @unique // subdominio: <slug>.odontoapp.com — clave del login multi-tenant
+  name String
+
+  // ── Branding (personalización por cliente) ──
+  logoUrl        String?
+  primaryColor   String  @default("#0d9488")
+  secondaryColor String  @default("#0f172a")
+
+  // ── Contacto ──
+  email    String?
+  phone    String?
+  address  String?
+  province String?
+  timezone String  @default("America/Argentina/Buenos_Aires")
+
+  // ── Configuración operativa (horarios, duración default, etc.) ──
+  settings Json @default("{}")
+
+  // ── Suscripción ──
+  subscriptionStatus SubscriptionStatus @default(TRIAL)
+  trialEndsAt        DateTime?
+  planTier           String             @default("basic")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime? // soft delete
+
+  users        User[]
+  doctors      Doctor[]
+  patients     Patient[]
+  appointments Appointment[]
+  auditLogs    AuditLog[]
+
+  @@index([slug])
+}
+
+// ══════════════ USUARIOS DEL SISTEMA ══════════════
+// Quien inicia sesión. Pertenece a UNA clínica.
+
+model User {
+  id           String   @id @default(cuid())
+  clinicId     String
+  clinic       Clinic   @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  email        String
+  passwordHash String
+  name         String
+  role         UserRole @default(ASSISTANT)
+  isActive     Boolean  @default(true)
+  lastLoginAt  DateTime?
+
+  // Un usuario DOCTOR puede tener un perfil clínico vinculado (1:1 opcional)
+  doctorProfile Doctor?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  // Email único POR CLÍNICA → el login se resuelve por subdominio + email
+  @@unique([clinicId, email])
+  @@index([clinicId])
+}
+
+// ══════════════ PROFESIONALES ══════════════
+// Perfil clínico. Puede o NO tener login (un doctor en agenda
+// que no usa el sistema sigue siendo un Doctor sin User).
+
+model Doctor {
+  id       String @id @default(cuid())
+  clinicId String
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  // Vínculo opcional con la cuenta de login
+  userId String? @unique
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  name      String
+  specialty String?
+  license   String? // matrícula profesional
+  color     String? // color asignado en agenda
+  isActive  Boolean @default(true)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  appointments Appointment[]
+
+  @@index([clinicId])
+}
+
+// ══════════════ PACIENTES ══════════════
+
+model Patient {
+  id       String @id @default(cuid())
+  clinicId String
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  firstName String
+  lastName  String
+  dni       String?
+  phone     String?
+  email     String?
+  birthDate DateTime?
+  address   String?
+  province  String?
+
+  // Cobertura
+  coverageType CoverageType @default(PARTICULAR)
+  coverageName String?
+
+  // Datos clínicos sensibles (candidatos a cifrado a nivel aplicación)
+  medicalAlert String?
+  notes        String?
+
+  // Saldo (puede calcularse desde pagos; se deja desnormalizado opcional)
+  balance Int @default(0) // en centavos
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime? // soft delete → habilita "derecho al olvido" diferido
+
+  appointments Appointment[]
+
+  // DNI único dentro de la clínica (no global: dos clínicas pueden tener el mismo DNI)
+  @@unique([clinicId, dni])
+  @@index([clinicId])
+  @@index([clinicId, lastName])
+}
+
+// ══════════════ TURNOS / AGENDA ══════════════
+
+model Appointment {
+  id       String @id @default(cuid())
+  clinicId String
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  patientId String
+  patient   Patient @relation(fields: [patientId], references: [id], onDelete: Restrict)
+
+  doctorId String
+  doctor   Doctor  @relation(fields: [doctorId], references: [id], onDelete: Restrict)
+
+  startsAt    DateTime
+  endsAt      DateTime
+  durationMin Int
+  status      AppointmentStatus @default(PENDING)
+  reason      String?
+  notes       String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([clinicId, startsAt])
+  @@index([clinicId, doctorId, startsAt]) // clave para validar solapamientos rápido
+  @@index([patientId])
+}
+
+// ══════════════ AUDITORÍA ══════════════
+// Trazabilidad de acciones sensibles (acceso, edición, borrado de PII).
+
+model AuditLog {
+  id       String @id @default(cuid())
+  clinicId String
+  clinic   Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  userId    String?
+  action    String // "patient.update", "appointment.delete", "patient.export"
+  entity    String // "Patient", "Appointment"
+  entityId  String?
+  metadata  Json?
+  ipAddress String?
+  userAgent String?
+
+  createdAt DateTime @default(now())
+
+  @@index([clinicId, createdAt])
+  @@index([clinicId, entity, entityId])
+}
